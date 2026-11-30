@@ -14,7 +14,12 @@ import {
 import { privateIcpStore } from '$icp/stores/private-icp.store';
 import { ZERO } from '$lib/constants/app.constants';
 import { ProgressStepsPrivateIcp } from '$lib/enums/progress-steps';
-import { mockIdentity, mockPrincipal2, mockPrincipalText } from '$tests/mocks/identity.mock';
+import {
+	mockIdentity,
+	mockPrincipal,
+	mockPrincipal2,
+	mockPrincipalText
+} from '$tests/mocks/identity.mock';
 import type { Identity } from '@icp-sdk/core/agent';
 import type { OnProgress, Snapshot } from 'menese-shielded-icp';
 import { get } from 'svelte/store';
@@ -22,8 +27,17 @@ import { get } from 'svelte/store';
 const engine = vi.hoisted(() => ({
 	created: [] as { identity: unknown; keysBase: string }[],
 	failNextOpen: false,
-	instances: [] as unknown[]
+	instances: [] as unknown[],
+	// When set, `open` (or an action) waits for it: an open stalled on the network, an action in progress.
+	openGate: undefined as Promise<void> | undefined,
+	actGate: undefined as Promise<void> | undefined
 }));
+
+const deferred = () => {
+	let resolve: () => void = () => undefined;
+	const promise = new Promise<void>((done) => (resolve = done));
+	return { promise, resolve };
+};
 
 const snapshotOf = (privateE8s: bigint): Snapshot => ({
 	privateE8s,
@@ -45,7 +59,7 @@ vi.mock('menese-shielded-icp', () => {
 				engine.failNextOpen = false;
 				return Promise.reject(new Error('directory unreachable'));
 			}
-			return Promise.resolve();
+			return engine.openGate ?? Promise.resolve();
 		});
 		sync = vi.fn(() => {
 			this.snapshot = snapshotOf(100_000_000n);
@@ -63,11 +77,11 @@ vi.mock('menese-shielded-icp', () => {
 		);
 		enable = vi.fn(() => Promise.resolve());
 		close = vi.fn();
-		private act = ({ onProgress }: { onProgress: OnProgress }) => {
+		private act = async ({ onProgress }: { onProgress: OnProgress }) => {
 			onProgress({ step: 'prove', fraction: 0.4 });
+			await engine.actGate;
 			onProgress({ step: 'submit', fraction: 0.8 });
 			this.snapshot = snapshotOf(50_000_000n);
-			return Promise.resolve();
 		};
 		makePrivate = vi.fn(this.act);
 		moveOut = vi.fn(this.act);
@@ -108,6 +122,8 @@ interface MockEngine {
 const instance = (index: number): MockEngine => engine.instances[index] as MockEngine;
 
 const otherIdentity = { getPrincipal: () => mockPrincipal2 } as unknown as Identity;
+// The same account after its session is renewed in another tab: a new Identity object.
+const renewedIdentity = { getPrincipal: () => mockPrincipal } as unknown as Identity;
 
 describe('private-icp.services', () => {
 	beforeEach(async () => {
@@ -115,6 +131,8 @@ describe('private-icp.services', () => {
 		engine.created.length = 0;
 		engine.instances.length = 0;
 		engine.failNextOpen = false;
+		engine.openGate = undefined;
+		engine.actGate = undefined;
 		clearLocalData.mockClear();
 	});
 
@@ -146,6 +164,47 @@ describe('private-icp.services', () => {
 
 			expect(snapshot.privateE8s).toBe(100_000_000n);
 			expect(get(privateIcpStore)[mockPrincipalText]?.privateE8s).toBe(100_000_000n);
+		});
+
+		it("opens a new engine when the account's session is renewed, and closes the previous one", async () => {
+			await loadPrivateIcp({ identity: mockIdentity });
+			await loadPrivateIcp({ identity: renewedIdentity });
+
+			expect(engine.created).toHaveLength(2);
+			expect(engine.created[1]?.identity).toBe(renewedIdentity);
+
+			await vi.waitFor(() => expect(instance(0).close).toHaveBeenCalledOnce());
+
+			await loadPrivateIcp({ identity: renewedIdentity });
+
+			expect(engine.created).toHaveLength(2);
+			expect(instance(1).close).not.toHaveBeenCalled();
+		});
+
+		it('keeps the previous engine open until the action using it settles', async () => {
+			await loadPrivateIcp({ identity: mockIdentity });
+
+			const action = deferred();
+			engine.actGate = action.promise;
+			const running = makeIcpPrivate({
+				identity: mockIdentity,
+				amount: 100_000_000n,
+				progress: () => undefined
+			});
+
+			await vi.waitFor(() => expect(instance(0).makePrivate).toHaveBeenCalledOnce());
+			engine.actGate = undefined;
+
+			await loadPrivateIcp({ identity: renewedIdentity });
+
+			expect(instance(0).close).not.toHaveBeenCalled();
+
+			action.resolve();
+			await running;
+
+			await vi.waitFor(() => expect(instance(0).close).toHaveBeenCalledOnce());
+
+			expect(instance(1).close).not.toHaveBeenCalled();
 		});
 
 		it('opens again after a failed open', async () => {
@@ -338,6 +397,49 @@ describe('private-icp.services', () => {
 			expect(instance(0).close).toHaveBeenCalledOnce();
 			expect(get(privateIcpStore)).toEqual({});
 			expect(clearLocalData).toHaveBeenCalledOnce();
+		});
+
+		it('does not wait for an engine still opening, and closes it once it opens', async () => {
+			const open = deferred();
+			engine.openGate = open.promise;
+
+			const loading = loadPrivateIcp({ identity: mockIdentity });
+			await vi.waitFor(() => expect(instance(0).open).toHaveBeenCalledOnce());
+
+			// Resolves while the open is still stalled.
+			await clearIdbPrivateIcp();
+
+			expect(clearLocalData).toHaveBeenCalledOnce();
+			expect(instance(0).close).not.toHaveBeenCalled();
+
+			open.resolve();
+
+			await expect(loading).rejects.toThrow('closed while it opened');
+			expect(instance(0).close).toHaveBeenCalledOnce();
+			expect(instance(0).sync).not.toHaveBeenCalled();
+			expect(get(privateIcpStore)).toEqual({});
+		});
+
+		it('stops an action in progress and keeps nothing it read', async () => {
+			await loadPrivateIcp({ identity: mockIdentity });
+
+			const action = deferred();
+			engine.actGate = action.promise;
+			const running = moveIcpOutOfPrivate({
+				identity: mockIdentity,
+				amount: 100_000_000n,
+				progress: () => undefined
+			});
+			await vi.waitFor(() => expect(instance(0).moveOut).toHaveBeenCalledOnce());
+
+			await clearIdbPrivateIcp();
+
+			await vi.waitFor(() => expect(instance(0).close).toHaveBeenCalledOnce());
+
+			action.resolve();
+			await running;
+
+			expect(get(privateIcpStore)).toEqual({});
 		});
 
 		it('opens a new engine after clearing', async () => {
