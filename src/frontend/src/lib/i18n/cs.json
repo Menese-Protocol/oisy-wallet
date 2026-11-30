@@ -1315,6 +1315,9 @@
 			"payments_to_you": "",
 			"your_unclaimed_sends": "",
 			"reference": "",
+			"have_reference": "",
+			"reference_placeholder": "",
+			"find": "",
 			"sent_to": "",
 			"claim": "",
 			"take_back": "",
@@ -1328,7 +1331,13 @@
 			"open_failed": "",
 			"not_possible": "",
 			"failed": "",
-			"invalid_recipient": ""
+			"invalid_recipient": "",
+			"reference_invalid": "",
+			"reference_direct": "",
+			"reference_not_found": "",
+			"payment_incomplete": "",
+			"payment_settled": "",
+			"payment_below_fee": ""
 		}
 	},
 	"active_user_transactions": {

@@ -2,6 +2,7 @@ import {
 	claimPrivateIcpPayment,
 	clearIdbPrivateIcp,
 	enablePrivateIcp,
+	findPrivateIcpPayment,
 	loadPrivateIcp,
 	makeIcpPrivate,
 	moveIcpOutOfPrivate,
@@ -9,7 +10,8 @@ import {
 	quotePrivateIcpPayment,
 	sendIcpPrivately,
 	takeBackPrivateIcpPayment,
-	toProgressStep
+	toProgressStep,
+	warmUpPrivateIcp
 } from '$icp/services/private-icp.services';
 import { privateIcpStore } from '$icp/stores/private-icp.store';
 import { ZERO } from '$lib/constants/app.constants';
@@ -21,7 +23,7 @@ import {
 	mockPrincipalText
 } from '$tests/mocks/identity.mock';
 import type { Identity } from '@icp-sdk/core/agent';
-import type { OnProgress, Snapshot } from 'menese-shielded-icp';
+import type { FindPaymentResult, IncomingPayment, OnProgress, Snapshot } from 'menese-shielded-icp';
 import { get } from 'svelte/store';
 
 const engine = vi.hoisted(() => ({
@@ -30,7 +32,8 @@ const engine = vi.hoisted(() => ({
 	instances: [] as unknown[],
 	// When set, `open` (or an action) waits for it: an open stalled on the network, an action in progress.
 	openGate: undefined as Promise<void> | undefined,
-	actGate: undefined as Promise<void> | undefined
+	actGate: undefined as Promise<void> | undefined,
+	found: { error: 'reference-not-found' } as FindPaymentResult
 }));
 
 const deferred = () => {
@@ -76,6 +79,7 @@ vi.mock('menese-shielded-icp', () => {
 			})
 		);
 		enable = vi.fn(() => Promise.resolve());
+		findPayment = vi.fn(() => Promise.resolve(engine.found));
 		close = vi.fn();
 		private act = async ({ onProgress }: { onProgress: OnProgress }) => {
 			onProgress({ step: 'prove', fraction: 0.4 });
@@ -116,6 +120,7 @@ interface MockEngine {
 	takeBack: ReturnType<typeof vi.fn>;
 	moveOut: ReturnType<typeof vi.fn>;
 	enable: ReturnType<typeof vi.fn>;
+	findPayment: ReturnType<typeof vi.fn>;
 	fees: { sendE8s: bigint };
 	keysCached: boolean;
 }
@@ -133,6 +138,7 @@ describe('private-icp.services', () => {
 		engine.failNextOpen = false;
 		engine.openGate = undefined;
 		engine.actGate = undefined;
+		engine.found = { error: 'reference-not-found' };
 		clearLocalData.mockClear();
 	});
 
@@ -362,6 +368,124 @@ describe('private-icp.services', () => {
 			});
 
 			expect(result).toEqual({ claimable: false, reference: '48213-0-7' });
+		});
+	});
+
+	describe('findPrivateIcpPayment', () => {
+		const payment: IncomingPayment = {
+			id: 'otk-1',
+			amountE8s: 15_000_000n,
+			parts: 2,
+			reference: '41-42-3',
+			orderId: null,
+			receivedAt: 0
+		} as unknown as IncomingPayment;
+
+		it('returns what the engine finds by the reference, without reading the balance', async () => {
+			engine.found = { payment };
+
+			const result = await findPrivateIcpPayment({ identity: mockIdentity, reference: '41-42-3' });
+
+			expect(result).toEqual({ payment });
+			expect(instance(0).findPayment).toHaveBeenCalledWith({ reference: '41-42-3' });
+			expect(instance(0).sync).not.toHaveBeenCalled();
+		});
+
+		it('passes on why nothing was found', async () => {
+			engine.found = { error: 'payment-settled' };
+
+			await expect(
+				findPrivateIcpPayment({ identity: mockIdentity, reference: '41-42-3' })
+			).resolves.toEqual({ error: 'payment-settled' });
+		});
+
+		it('lists the payment with the others once the balance has been read', async () => {
+			await loadPrivateIcp({ identity: mockIdentity });
+			engine.found = { payment };
+
+			await findPrivateIcpPayment({ identity: mockIdentity, reference: '41-42-3' });
+
+			const stored = get(privateIcpStore)[mockPrincipalText];
+
+			expect(stored?.incoming).toEqual([payment]);
+			expect(stored?.privateE8s).toBe(100_000_000n);
+		});
+
+		it('stores nothing before the balance has been read', async () => {
+			engine.found = { payment };
+
+			await findPrivateIcpPayment({ identity: mockIdentity, reference: '41-42-3' });
+
+			expect(get(privateIcpStore)).toEqual({});
+		});
+
+		it('stores nothing from a claim refused before the balance was read', async () => {
+			engine.found = { payment };
+			await findPrivateIcpPayment({ identity: mockIdentity, reference: '41-42-3' });
+			instance(0).claim.mockRejectedValueOnce(new Error('REJECT:nullifier-spent'));
+
+			await expect(
+				claimPrivateIcpPayment({
+					identity: mockIdentity,
+					paymentId: payment.id,
+					progress: () => undefined
+				})
+			).rejects.toThrow('REJECT:nullifier-spent');
+
+			expect(get(privateIcpStore)).toEqual({});
+		});
+	});
+
+	describe('warmUpPrivateIcp', () => {
+		it('loads nothing on a device where this account has not opened Private ICP', async () => {
+			await warmUpPrivateIcp({ identity: mockIdentity });
+
+			expect(engine.created).toHaveLength(0);
+		});
+
+		it('reads the balance in the background once this account has opened it on this device', async () => {
+			await loadPrivateIcp({ identity: mockIdentity });
+
+			await warmUpPrivateIcp({ identity: mockIdentity });
+
+			expect(instance(0).sync).toHaveBeenCalledTimes(2);
+		});
+
+		it('loads nothing for another account on the same device', async () => {
+			await loadPrivateIcp({ identity: mockIdentity });
+
+			await warmUpPrivateIcp({ identity: otherIdentity });
+
+			expect(engine.created).toHaveLength(1);
+		});
+
+		it('forgets on sign-out that this device used it', async () => {
+			await loadPrivateIcp({ identity: mockIdentity });
+			await clearIdbPrivateIcp();
+
+			await warmUpPrivateIcp({ identity: mockIdentity });
+
+			expect(engine.created).toHaveLength(1);
+		});
+
+		it('leaves a failure to the open the user makes', async () => {
+			await loadPrivateIcp({ identity: mockIdentity });
+			engine.failNextOpen = true;
+
+			await expect(warmUpPrivateIcp({ identity: renewedIdentity })).resolves.toBeUndefined();
+		});
+
+		it('shares its read with the modal opening meanwhile', async () => {
+			await loadPrivateIcp({ identity: mockIdentity });
+			const opening = deferred();
+			engine.openGate = opening.promise;
+
+			const warming = warmUpPrivateIcp({ identity: renewedIdentity });
+			const modal = loadPrivateIcp({ identity: renewedIdentity });
+			opening.resolve();
+			await Promise.all([warming, modal]);
+
+			expect(instance(1).sync).toHaveBeenCalledOnce();
 		});
 	});
 

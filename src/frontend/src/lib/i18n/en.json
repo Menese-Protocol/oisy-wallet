@@ -1315,6 +1315,9 @@
 			"payments_to_you": "Payments to you",
 			"your_unclaimed_sends": "Your unclaimed sends",
 			"reference": "Reference: $reference",
+			"have_reference": "Have a payment reference?",
+			"reference_placeholder": "Payment reference",
+			"find": "Find",
 			"sent_to": "To $principal",
 			"claim": "Claim",
 			"take_back": "Take back",
@@ -1328,7 +1331,13 @@
 			"open_failed": "Private ICP could not be opened. Please try again. Reason: $reason",
 			"not_possible": "This is not possible: $reason",
 			"failed": "It did not complete. Reason: $reason",
-			"invalid_recipient": "Enter a valid principal."
+			"invalid_recipient": "Enter a valid principal.",
+			"reference_invalid": "This is not a payment reference. Check it and try again.",
+			"reference_direct": "This payment went straight into a private balance, so there is nothing to claim.",
+			"reference_not_found": "No payment to you was found with this reference.",
+			"payment_incomplete": "Not every part of this payment is on the ledger yet. Try again shortly.",
+			"payment_settled": "This payment has already been claimed or taken back.",
+			"payment_below_fee": "This payment is smaller than the fee to claim it, so it cannot be claimed."
 		}
 	},
 	"active_user_transactions": {

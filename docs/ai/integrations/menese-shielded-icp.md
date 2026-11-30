@@ -11,7 +11,8 @@ service and the sign-out clean-up. The user-facing behaviour is specified in
 
 This document describes the complete integration, which lands in four pull requests: the
 package, service and sign-out clean-up; the Private button with Make private and Move out; Send
-privately; Claim and Take back.
+privately; Claim and Take back (with finding a payment by its reference and the background open
+for returning devices).
 
 ## What it does
 
@@ -49,11 +50,11 @@ submitted from a new identity used once, so the user's principal never appears o
 | Piece        | File                                                                              | Notes                                                                                                                                                 |
 | ------------ | --------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Flag         | `src/frontend/src/env/private-icp.env.ts`                                         | `PRIVATE_ICP_ENABLED = LOCAL \|\| STAGING`. Rollout adds `BETA`, then `PROD`; removing them is the kill switch. `PRIVATE_ICP_KEYS_BASE = '/zk-keys'`. |
-| Entry point  | `src/frontend/src/lib/components/hero/Actions.svelte` → `PrivateIcpButton.svelte` | ICP token page only, transactions page only.                                                                                                          |
+| Entry point  | `src/frontend/src/lib/components/hero/Actions.svelte` → `PrivateIcpButton.svelte` | ICP token page only, transactions page only. Starts the background open (`warmUpPrivateIcp`) for a device where the account used Private ICP.         |
 | Modal        | `src/frontend/src/icp/components/private-icp/`                                    | Overview → Form → Review → Progress (`WizardStepsPrivateIcp`). Claim and Take back open Review straight from their row.                               |
 | Service      | `src/frontend/src/icp/services/private-icp.services.ts`                           | One engine per principal, opened on demand and reused; maps the engine's steps to `ProgressStepsPrivateIcp`.                                          |
 | Store        | `src/frontend/src/icp/stores/private-icp.store.ts`                                | Last snapshot per principal.                                                                                                                          |
-| Sign-out     | `src/frontend/src/lib/services/auth.services.ts`                                  | `clearIdbPrivateIcp` closes open engines and deletes the package's two IndexedDB databases.                                                           |
+| Sign-out     | `src/frontend/src/lib/services/auth.services.ts`                                  | `clearIdbPrivateIcp` closes open engines, deletes the package's two IndexedDB databases and the `oisy_private_icp_used_*` local-storage flags.        |
 | Analytics    | `src/frontend/src/lib/services/private-icp-analytics.services.ts`                 | `private_icp` event for open, make private and move out only.                                                                                         |
 | Proving keys | `src/frontend/static/zk-keys/`                                                    | Served at `/zk-keys`; see below.                                                                                                                      |
 
@@ -61,7 +62,31 @@ submitted from a new identity used once, so the user's principal never appears o
 dynamic imports, emitted by Vite (`?worker`, `?url`). A session that never opens Private ICP
 downloads none of them and makes no call to the shielded ledger or the directory. Opening derives
 the vetKey (one update call to the directory) and reads the ledger's public log. The engine stays in
-memory for the page's lifetime; nothing syncs in the background.
+memory for the page's lifetime.
+
+**Background open.** The first open of an account on a device sets a local-storage flag
+(`oisy_private_icp_used_<principal>`). On later visits to the ICP page, `warmUpPrivateIcp` opens
+Private ICP in the background for that account only, so the balance is ready when the modal opens; a
+modal opened meanwhile shares the same read. Without the flag nothing loads, as before.
+
+**What a device reads.** The package keeps three things on the device, each sealed with a key
+derived from the account's vetKey and checked against the chain before use (a record that does not
+match is discarded and read again):
+
+- the note cache: the account's own notes, so only notes added since are scanned;
+- the claim scan's place: how far the envelopes of claimable payments were searched and what was
+  found, so a returning device searches only envelopes added since (a new device searches all of
+  them, newest first, across Web Workers);
+- a copy of the ledger's public log, in pages that never change: the spent set and the Merkle
+  tree every proof needs come from it, so a returning device reads only the last page and what
+  follows. The whole log is read rather than single positions on purpose: asking for one note would
+  tell whoever answers which note the account cares about.
+
+**Finding a payment by its reference.** The overview takes a payment reference the sender shared.
+The engine (`findPayment`) opens only the envelopes the reference names, and reads the log from
+the page holding the earliest note of every envelope on that envelope page, which reveals nothing
+the envelope page does not already show. Claim's Review opens at once, even while the balance is
+still loading.
 
 **Analytics.** A private send, a claim or a take-back never emits an event, on success or failure:
 the event's time alone could tie a session to one entry on the shielded ledger's public log. Make
@@ -115,13 +140,13 @@ npx vitest run src/frontend/src/tests/icp/components/private-icp \
   src/frontend/src/tests/lib/services/private-icp-analytics.services.spec.ts
 ```
 
-| Spec                                                                                 | Covers                                                                                                                                                                                          |
-| ------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `private-icp.services.spec.ts`                                                       | One engine per principal; a failed open is not cached; step mapping; errors pass through; the claim/take-back quote; sign-out clean-up.                                                         |
-| `PrivateIcpModal.spec.ts`                                                            | Every flow end to end with the services mocked: quoted fees, refusals returning to Review, invalid recipients, and **no analytics event for a send, claim or take-back on success or failure**. |
-| `PrivateIcpOverview.spec.ts`, `PrivateIcpReview.spec.ts`, `PrivateIcpButton.spec.ts` | Balances, lists, disabled states, fee and amount display.                                                                                                                                       |
-| `private-icp.utils.spec.ts`                                                          | Recipient validation (canonical text only, never the anonymous principal), formatting, progress steps.                                                                                          |
-| `private-icp-analytics.services.spec.ts`                                             | Event shape: the step and result only, never an amount, principal or reference.                                                                                                                 |
+| Spec                                                                                 | Covers                                                                                                                                                                                                                                                                                                 |
+| ------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `private-icp.services.spec.ts`                                                       | One engine per principal; a failed open is not cached; step mapping; errors pass through; the claim/take-back quote; finding a payment by reference (stored only once the balance was read); the background open only for an account that used it on this device, sharing its read; sign-out clean-up. |
+| `PrivateIcpModal.spec.ts`                                                            | Every flow end to end with the services mocked: quoted fees, refusals returning to Review, invalid recipients, a claim from a reference while the balance still loads, and **no analytics event for a send, claim or take-back on success or failure**.                                                |
+| `PrivateIcpOverview.spec.ts`, `PrivateIcpReview.spec.ts`, `PrivateIcpButton.spec.ts` | Balances, lists, disabled states, fee and amount display; the background open asked for only when signed in.                                                                                                                                                                                           |
+| `private-icp.utils.spec.ts`                                                          | Recipient validation (canonical text only, never the anonymous principal), formatting, progress steps.                                                                                                                                                                                                 |
+| `private-icp-analytics.services.spec.ts`                                             | Event shape: the step and result only, never an amount, principal or reference.                                                                                                                                                                                                                        |
 
 `vitest.setup.ts` mocks `menese-shielded-icp/local-data`, as `idb-keyval` is mocked, so sign-out's
 clean-up never reaches fake-indexeddb.
@@ -137,13 +162,17 @@ npm run build            # bindings and wasm checked against their recorded hash
 npm run test:acceptance  # the built package against the real ledger and directory on PocketIC
 ```
 
-The acceptance run covers make private, private send, claimable send and claim, take back,
-receipts and move out, with exact balances and the pool's books after every step. The two wasm
+The acceptance run covers make private, private send, claimable send, a payment found by its
+reference and claimed at once, take back, receipts and move out, with exact balances and the pool's
+books after every step, and a second session on the same device that searches no envelope. The two wasm
 modules rebuild byte for byte from source (`tools/build-wasm.sh`; hashes in `WASM-HASHES.txt`).
 
 ## Limits
 
 - ICP only; the same ledger family's ckBTC pool is not wired in.
 - The private balance is shown only in the modal and is not counted in portfolio totals.
-- No background sync; the first open on each page load derives the vetKey again (a few seconds).
+- The first open on each page load derives the vetKey again (a few seconds); the background open
+  does this before the modal is opened, for devices where the account used Private ICP.
+- A new device reads the ledger's whole public log once, for the Merkle tree of its first proof,
+  even when it claims a payment found by its reference.
 - No receipts UI, although the package can make and check payment receipts.

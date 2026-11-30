@@ -1,6 +1,12 @@
 <script lang="ts">
 	import { isNullish, nonNullish } from '@dfinity/utils';
-	import type { IncomingPayment, PendingSent, Quote, StepId } from 'menese-shielded-icp';
+	import type {
+		FindPaymentResult,
+		IncomingPayment,
+		PendingSent,
+		Quote,
+		StepId
+	} from 'menese-shielded-icp';
 	import { onMount } from 'svelte';
 	import { ICP_TOKEN } from '$env/tokens/tokens.icp.env';
 	import PrivateIcpForm from '$icp/components/private-icp/PrivateIcpForm.svelte';
@@ -9,6 +15,7 @@
 	import PrivateIcpReview from '$icp/components/private-icp/PrivateIcpReview.svelte';
 	import {
 		claimPrivateIcpPayment,
+		findPrivateIcpPayment,
 		loadPrivateIcp,
 		makeIcpPrivate,
 		moveIcpOutOfPrivate,
@@ -50,6 +57,8 @@
 	let quote = $state<Quote | undefined>();
 	let quotedSteps = $state<StepId[]>([]);
 	let openError = $state<string | undefined>();
+	let finding = $state(false);
+	let findError = $state<string | undefined>();
 	let progressStep = $state<ProgressStepsPrivateIcp>(ProgressStepsPrivateIcp.INITIALIZATION);
 	let currentStep = $state<WizardStep<WizardStepsPrivateIcp> | undefined>();
 	let modal = $state<WizardModal<WizardStepsPrivateIcp>>();
@@ -170,6 +179,55 @@
 		action = next;
 		payment = row;
 		review();
+	};
+
+	const FIND_ERRORS: Record<
+		Extract<FindPaymentResult, { error: string }>['error'],
+		| 'reference_invalid'
+		| 'reference_direct'
+		| 'reference_not_found'
+		| 'payment_incomplete'
+		| 'payment_settled'
+		| 'payment_below_fee'
+	> = {
+		'reference-invalid': 'reference_invalid',
+		'reference-direct': 'reference_direct',
+		'reference-not-found': 'reference_not_found',
+		'payment-incomplete': 'payment_incomplete',
+		'payment-settled': 'payment_settled',
+		'payment-below-fee': 'payment_below_fee'
+	};
+
+	// A payment found by its reference opens its claim Review at once, without waiting for the balance:
+	// the lookup opens only the envelopes the reference names.
+	const findPayment = async (reference: string) => {
+		const identity = $authIdentity;
+		if (isNullish(identity)) {
+			return;
+		}
+
+		finding = true;
+		findError = undefined;
+
+		try {
+			const result = await findPrivateIcpPayment({ identity, reference });
+
+			if ('error' in result) {
+				findError = $i18n.private_icp.error[FIND_ERRORS[result.error]];
+				return;
+			}
+
+			// The user moved on (another action, or another account) while it was looked up.
+			if (currentStep?.name !== WizardStepsPrivateIcp.OVERVIEW || ownerChanged) {
+				return;
+			}
+
+			startPayment({ next: 'claim', row: result.payment });
+		} catch (err: unknown) {
+			findError = replacePlaceholders($i18n.private_icp.error.failed, { $reason: reasonOf(err) });
+		} finally {
+			finding = false;
+		}
 	};
 
 	const review = () => {
@@ -322,7 +380,10 @@
 		{#if currentStep?.name === WizardStepsPrivateIcp.OVERVIEW}
 			<PrivateIcpOverview
 				error={openError}
+				{findError}
+				{finding}
 				onClaim={(row) => startPayment({ next: 'claim', row })}
+				onFindPayment={findPayment}
 				onMakePrivate={() => start('makePrivate')}
 				onMoveOut={() => start('moveOut')}
 				onSend={() => start('send')}

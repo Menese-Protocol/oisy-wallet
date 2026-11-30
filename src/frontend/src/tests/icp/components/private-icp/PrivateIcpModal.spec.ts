@@ -5,10 +5,13 @@ import { ZERO } from '$lib/constants/app.constants';
 import {
 	PRIVATE_ICP_BALANCE,
 	PRIVATE_ICP_CLAIM_BUTTON,
+	PRIVATE_ICP_FIND_BUTTON,
+	PRIVATE_ICP_FORM,
 	PRIVATE_ICP_FORM_REVIEW_BUTTON,
 	PRIVATE_ICP_MAKE_PRIVATE_BUTTON,
 	PRIVATE_ICP_MOVE_OUT_BUTTON,
 	PRIVATE_ICP_RECIPIENT_INPUT,
+	PRIVATE_ICP_REFERENCE_INPUT,
 	PRIVATE_ICP_REVIEW,
 	PRIVATE_ICP_REVIEW_BACK_BUTTON,
 	PRIVATE_ICP_REVIEW_CONFIRM_BUTTON,
@@ -587,6 +590,94 @@ describe('PrivateIcpModal', () => {
 
 			await waitFor(() => {
 				expect(takeBackSpy).toHaveBeenCalledWith(expect.objectContaining({ paymentId: 'otk-out' }));
+			});
+		});
+
+		describe('by its reference', () => {
+			let findSpy: MockInstance;
+
+			// a payment the sender told the user about, not yet listed
+			const shared = { id: 'otk-ref', amountE8s: 25_000_000n, reference: '9-4-2', receivedAt: 2 };
+
+			beforeEach(() => {
+				findSpy = vi
+					.spyOn(privateIcpServices, 'findPrivateIcpPayment')
+					.mockResolvedValue({ payment: shared } as Awaited<
+						ReturnType<typeof privateIcpServices.findPrivateIcpPayment>
+					>);
+			});
+
+			const find = async (reference: string) => {
+				const result = render(PrivateIcpModal);
+
+				await waitFor(() => {
+					expect(result.getByTestId(PRIVATE_ICP_REFERENCE_INPUT)).toBeInTheDocument();
+				});
+
+				await fireEvent.input(result.getByTestId(PRIVATE_ICP_REFERENCE_INPUT), {
+					target: { value: reference }
+				});
+				await fireEvent.click(result.getByTestId(PRIVATE_ICP_FIND_BUTTON));
+
+				return result;
+			};
+
+			it('claims it from Review while the balance is still loading', async () => {
+				// the balance read never ends in this test: the lookup does not wait for it
+				loadSpy.mockImplementation(() => new Promise(() => undefined));
+
+				const result = await find(' 9-4-2 ');
+
+				await waitFor(() => {
+					expect(result.getByTestId(PRIVATE_ICP_REVIEW_CONFIRM_BUTTON)).toBeEnabled();
+				});
+
+				expect(findSpy).toHaveBeenCalledWith({ identity: mockIdentity, reference: '9-4-2' });
+				expect(result.getByTestId(PRIVATE_ICP_REVIEW)).toHaveTextContent(
+					`${en.private_icp.text.you_receive} 0.25 ICP`
+				);
+
+				await fireEvent.click(result.getByTestId(PRIVATE_ICP_REVIEW_CONFIRM_BUTTON));
+
+				await waitFor(() => {
+					expect(claimSpy).toHaveBeenCalledWith(
+						expect.objectContaining({ identity: mockIdentity, paymentId: 'otk-ref' })
+					);
+				});
+			});
+
+			it('says why the reference has nothing to claim, and stays on the overview', async () => {
+				findSpy.mockResolvedValue({ error: 'payment-settled' });
+
+				const result = await find('9-4-2');
+
+				await waitFor(() => {
+					expect(result.getByText(en.private_icp.error.payment_settled)).toBeInTheDocument();
+				});
+
+				expect(result.queryByTestId(PRIVATE_ICP_REVIEW)).not.toBeInTheDocument();
+				expect(claimSpy).not.toHaveBeenCalled();
+			});
+
+			it('does not leave what the user moved on to when the lookup ends', async () => {
+				let answer: (value: { payment: typeof shared }) => void = () => undefined;
+				findSpy.mockImplementation(
+					() => new Promise((resolve) => (answer = resolve as typeof answer))
+				);
+
+				const result = await find('9-4-2');
+
+				await waitFor(() => {
+					expect(result.getByTestId(PRIVATE_ICP_MAKE_PRIVATE_BUTTON)).toBeEnabled();
+				});
+				await fireEvent.click(result.getByTestId(PRIVATE_ICP_MAKE_PRIVATE_BUTTON));
+				answer({ payment: shared });
+
+				await waitFor(() => {
+					expect(result.getByTestId(PRIVATE_ICP_FORM)).toBeInTheDocument();
+				});
+
+				expect(result.queryByTestId(PRIVATE_ICP_REVIEW)).not.toBeInTheDocument();
 			});
 		});
 

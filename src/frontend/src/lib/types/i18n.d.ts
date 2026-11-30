@@ -1040,6 +1040,9 @@ interface I18nPrivate_icp {
 		payments_to_you: string;
 		your_unclaimed_sends: string;
 		reference: string;
+		have_reference: string;
+		reference_placeholder: string;
+		find: string;
 		sent_to: string;
 		claim: string;
 		take_back: string;
@@ -1049,7 +1052,18 @@ interface I18nPrivate_icp {
 		claimed: string;
 		taken_back: string;
 	};
-	error: { open_failed: string; not_possible: string; failed: string; invalid_recipient: string };
+	error: {
+		open_failed: string;
+		not_possible: string;
+		failed: string;
+		invalid_recipient: string;
+		reference_invalid: string;
+		reference_direct: string;
+		reference_not_found: string;
+		payment_incomplete: string;
+		payment_settled: string;
+		payment_below_fee: string;
+	};
 }
 
 interface I18nActive_user_transactions {

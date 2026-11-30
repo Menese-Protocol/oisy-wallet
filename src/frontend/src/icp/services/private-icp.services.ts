@@ -2,8 +2,11 @@ import { PRIVATE_ICP_KEYS_BASE } from '$env/private-icp.env';
 import { privateIcpStore } from '$icp/stores/private-icp.store';
 import { ZERO } from '$lib/constants/app.constants';
 import { ProgressStepsPrivateIcp } from '$lib/enums/progress-steps';
+import { delByPrefix, get, set } from '$lib/utils/storage.utils';
+import { isNullish } from '@dfinity/utils';
 import type { Identity } from '@icp-sdk/core/agent';
 import type {
+	FindPaymentResult,
 	OnProgress,
 	PrivateEngine,
 	Quote,
@@ -37,6 +40,9 @@ interface Entry {
 	replaced: boolean;
 	// Closed, or set to close as soon as it has opened.
 	closing: boolean;
+	// The read of the ledger under way, shared by every caller that asks for one meanwhile (the
+	// background warm-up and the modal opening during it read once).
+	loading?: Promise<Snapshot>;
 }
 
 const engines = new Map<string, Entry>();
@@ -150,17 +156,22 @@ const withEngine = async <T>({
 	}
 };
 
+// Engines that have read the ledger: until then an engine's snapshot is its empty default (a claim
+// from a reference can be tried before the balance is read), which must never replace a real one.
+const engineRead = new WeakSet<PrivateEngine>();
+
 const keep = ({
 	identity,
-	snapshot,
+	engine,
 	current
 }: {
 	identity: Identity;
-	snapshot: Snapshot;
+	engine: PrivateEngine;
 	current: () => boolean;
 }): Snapshot => {
+	const { snapshot } = engine;
 	// Nothing read by an engine from before a sign-out goes back into the store.
-	if (current()) {
+	if (current() && engineRead.has(engine)) {
 		const key = identity.getPrincipal().toText();
 		privateIcpStore.update((all) => ({ ...all, [key]: { ...snapshot } }));
 	}
@@ -172,12 +183,83 @@ const onEngineProgress =
 	({ step }) =>
 		progress(toProgressStep(step));
 
+// Set once this account has opened Private ICP on this device, so later visits can open it in the
+// background (warmUpPrivateIcp). A device that never used it keeps downloading nothing. Removed on
+// sign-out with the rest of Private ICP's local data.
+const USED_KEY_PREFIX = 'oisy_private_icp_used_';
+const usedKey = (identity: Identity): string =>
+	`${USED_KEY_PREFIX}${identity.getPrincipal().toText()}`;
+
 // Opens the engine for this principal if needed, then reads the private balance, the payments waiting
 // to be claimed and this account's own unclaimed sends from the ledger.
-export const loadPrivateIcp = ({ identity }: { identity: Identity }): Promise<Snapshot> =>
+export const loadPrivateIcp = ({ identity }: { identity: Identity }): Promise<Snapshot> => {
+	const entry = entryFor(identity);
+
+	entry.loading ??= withEngine({
+		identity,
+		use: async ({ engine, current }) => {
+			await engine.sync();
+			engineRead.add(engine);
+			const snapshot = keep({ identity, engine, current });
+			if (current()) {
+				set({ key: usedKey(identity), value: true });
+			}
+			return snapshot;
+		}
+	}).finally(() => {
+		entry.loading = undefined;
+	});
+
+	return entry.loading;
+};
+
+// On a device where this account has opened Private ICP before, opens it and reads the ledger in the
+// background: the vetKey is derived and the claim scan resumes from where this device left it, so the
+// balance and payments are ready when the user opens Private ICP. A failure here is left to that open,
+// which shows it.
+export const warmUpPrivateIcp = async ({ identity }: { identity: Identity }): Promise<void> => {
+	if (get<boolean>({ key: usedKey(identity) }) !== true) {
+		return;
+	}
+
+	await loadPrivateIcp({ identity }).catch(() => undefined);
+};
+
+// A claimable payment to this account, found from the reference its sender shared. Only the envelopes
+// the reference names are opened, so it does not wait for the scan of every envelope on the ledger, and
+// it can be claimed at once. Once the balance has been read, the payment is also listed with the others;
+// before that, the engine's snapshot is not a read of the ledger yet, so nothing is stored.
+export const findPrivateIcpPayment = ({
+	identity,
+	reference
+}: {
+	identity: Identity;
+	reference: string;
+}): Promise<FindPaymentResult> =>
 	withEngine({
 		identity,
-		use: async ({ engine, current }) => keep({ identity, snapshot: await engine.sync(), current })
+		use: async ({ engine, current }) => {
+			const result = await engine.findPayment({ reference });
+
+			if ('payment' in result && current()) {
+				const key = identity.getPrincipal().toText();
+				const { payment } = result;
+				privateIcpStore.update((all) => {
+					const stored = all[key];
+					return isNullish(stored)
+						? all
+						: {
+								...all,
+								[key]: {
+									...stored,
+									incoming: [...stored.incoming.filter(({ id }) => id !== payment.id), payment]
+								}
+							};
+				});
+			}
+
+			return result;
+		}
 	});
 
 // What an action will cost and take, worked out before anything is sent.
@@ -230,10 +312,13 @@ const run = <T>({
 		identity,
 		use: async ({ engine, current }) => {
 			try {
-				return await action({ engine, onProgress: onEngineProgress(progress) });
+				const result = await action({ engine, onProgress: onEngineProgress(progress) });
+				// every action syncs once it is accepted
+				engineRead.add(engine);
+				return result;
 			} finally {
-				// Every action syncs once it is accepted; a refused one leaves the balance as it was.
-				keep({ identity, snapshot: engine.snapshot, current });
+				// A refused one leaves the balance as it was.
+				keep({ identity, engine, current });
 			}
 		}
 	});
@@ -292,13 +377,13 @@ export const enablePrivateIcp = ({ identity }: { identity: Identity }): Promise<
 		identity,
 		use: async ({ engine, current }) => {
 			await engine.enable();
-			keep({ identity, snapshot: engine.snapshot, current });
+			keep({ identity, engine, current });
 		}
 	});
 
-// On sign-out with storage clearing: closes every open engine and deletes what the engine kept on this
-// device (its note cache and proving-key cache). Neither holds a secret, but either shows that the
-// device has used Private ICP. `clearLocalData` is the package's small local-data module (no
+// On sign-out with storage clearing: closes every open engine and deletes what Private ICP kept on this
+// device (the engine's note cache and proving-key cache, and the flag that it was used). None holds a
+// secret, but each shows that the device has used Private ICP. `clearLocalData` is the package's small local-data module (no
 // dependencies), imported statically so sign-out never waits on loading it.
 //
 // Sign-out never waits on the network: an engine still opening (downloads, the directory call) is not
@@ -310,6 +395,7 @@ export const clearIdbPrivateIcp = async (): Promise<void> => {
 	privateIcpStore.set({});
 
 	open.forEach(retire);
+	delByPrefix({ prefix: USED_KEY_PREFIX });
 
 	await clearLocalData();
 };
