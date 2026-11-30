@@ -89,6 +89,22 @@
 		load();
 	});
 
+	// The account this modal was opened for. Another tab signing in with another account switches this
+	// tab to it: nothing reviewed for one account may be confirmed with the other, so the modal closes
+	// (an action already running carries on for the account it started with). A renewed session for
+	// the same account keeps it open.
+	const owner = $authIdentity?.getPrincipal().toText();
+	let signedInAs = $derived($authIdentity?.getPrincipal().toText());
+	let ownerChanged = $derived(signedInAs !== owner);
+	let closedForOwner = false;
+
+	$effect(() => {
+		if (ownerChanged && !closedForOwner && currentStep?.name !== WizardStepsPrivateIcp.PROGRESS) {
+			closedForOwner = true;
+			close();
+		}
+	});
+
 	const close = () =>
 		closeModal(() => {
 			sendAmount = undefined;
@@ -106,6 +122,12 @@
 	// Only the latest Review's quote counts: one that Back left behind must not replace it.
 	let quotes = 0;
 
+	// Leaving Review drops its pending quote.
+	const backFromReview = () => {
+		quotes++;
+		modal?.back();
+	};
+
 	const review = () => {
 		if (isNullish($authIdentity)) {
 			return;
@@ -122,18 +144,23 @@
 				}
 			})
 			.catch((err: unknown) => {
+				// A quote that Back or a newer Review left behind neither shows nor moves the wizard.
+				if (asked !== quotes) {
+					return;
+				}
+
 				toastsError({
 					msg: {
 						text: replacePlaceholders($i18n.private_icp.error.failed, { $reason: reasonOf(err) })
 					},
 					err
 				});
-				modal?.back();
+				backFromReview();
 			});
 	};
 
 	const confirm = async () => {
-		if (isNullish($authIdentity) || isNullish(quote) || !quote.possible) {
+		if (isNullish($authIdentity) || isNullish(quote) || !quote.possible || ownerChanged) {
 			return;
 		}
 
@@ -215,7 +242,7 @@
 			<PrivateIcpReview
 				{amount}
 				firstDeposit={action === 'makePrivate' && snapshot?.noteCount === 0}
-				onBack={() => modal?.back()}
+				onBack={backFromReview}
 				onConfirm={confirm}
 				{quote}
 			/>
