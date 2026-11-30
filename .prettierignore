@@ -18,3 +18,7 @@ yarn.lock
 
 # Recorded Solana RPC responses: large, machine-generated, and kept minified on purpose.
 src/frontend/src/tests/fixtures/solana/rpc
+
+# Proving-key files for Private ICP, kept exactly as menese-shielded-icp's split-keys tool writes
+# them, so they can be regenerated and compared byte for byte.
+src/frontend/static/zk-keys
